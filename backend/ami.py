@@ -97,6 +97,13 @@ AMI_TIMEOUT      = 5.0
 EVENT_TIMEOUT    = 1.0
 RECONNECT_INITIAL_DELAY = 3.0
 RECONNECT_MAX_DELAY     = 60.0
+# How often to re-pull Status + QueueStatus from Asterisk so phantom
+# active_calls / queue_entries (missed Hangup/Leave) cannot linger.
+try:
+    STATE_RECONCILE_INTERVAL = float(os.getenv('AMI_STATE_RECONCILE_INTERVAL', '30'))
+except ValueError:
+    STATE_RECONCILE_INTERVAL = 30.0
+STATE_RECONCILE_INTERVAL = max(5.0, STATE_RECONCILE_INTERVAL)
 DIALPLAN_CTX     = {'s','h','i','t','o','a','e','start','hangup','invalid','timeout'}
 DIALED_VARS      = {'EXTEN','DIALEDPEERNUMBER','DIALEDNUMBER','OUTNUM',
                     'DIAL_NUMBER','CALLEDNUM','FROM_DID'}
@@ -234,8 +241,10 @@ class AMIExtensionsMonitor:
         self.running   = False
         self._event_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
+        self._reconcile_task: Optional[asyncio.Task] = None
         self._reconnect_lock: asyncio.Lock = asyncio.Lock()
         self._reconnect_callbacks: List[Callable[[], Awaitable[None]]] = []
+        self._reconcile_callbacks: List[Callable[[], Awaitable[None]]] = []
         self._read_buffer: str = ""  # Buffer for partial messages
         self._read_lock: asyncio.Lock = asyncio.Lock()  # Prevent concurrent reads
 
@@ -338,10 +347,25 @@ class AMIExtensionsMonitor:
         """Register a callback invoked after AMI reconnects and state is re-synced."""
         self._reconnect_callbacks.append(cb)
 
+    def register_reconcile_callback(self, cb: Callable[[], Awaitable[None]]):
+        """Register a callback invoked after a periodic live-state reconcile changes state."""
+        self._reconcile_callbacks.append(cb)
+
     def start_reconnect_loop(self):
         """Start the background task that reconnects after AMI drops."""
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+
+    def start_reconcile_loop(self):
+        """Start periodic Status/QueueStatus reconcile against Asterisk."""
+        if STATE_RECONCILE_INTERVAL <= 0:
+            return
+        if self._reconcile_task is None or self._reconcile_task.done():
+            self._reconcile_task = asyncio.create_task(self._reconcile_loop())
+            log.info(
+                "AMI live-state reconcile every %.0fs (active calls + queue waiters)",
+                STATE_RECONCILE_INTERVAL,
+            )
 
     async def _handle_connection_lost(self, reason: str):
         async with self._reconnect_lock:
@@ -405,6 +429,58 @@ class AMIExtensionsMonitor:
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, RECONNECT_MAX_DELAY)
 
+    async def reconcile_live_state(self) -> bool:
+        """Rebuild active_calls and queue_entries from Asterisk Status/QueueStatus.
+
+        Asterisk is the source of truth: anything left only in OpDesk memory
+        (missed Hangup / QueueCallerLeave) is dropped. Returns True when the
+        in-memory key sets changed so callers can refresh UI clients.
+        """
+        if not self.connected:
+            return False
+
+        before_calls = set(self.active_calls)
+        before_entries = set(self.queue_entries)
+
+        await self.sync_active_calls(quiet=True)
+        await self.sync_queue_status(quiet=True)
+
+        after_calls = set(self.active_calls)
+        after_entries = set(self.queue_entries)
+        dropped_calls = before_calls - after_calls
+        dropped_entries = before_entries - after_entries
+        changed = (
+            before_calls != after_calls or before_entries != after_entries
+        )
+
+        if dropped_calls or dropped_entries:
+            log.info(
+                "AMI reconcile pruned phantoms: calls=%s queue_entries=%s",
+                sorted(dropped_calls) or "—",
+                sorted(dropped_entries) or "—",
+            )
+        return changed
+
+    async def _reconcile_loop(self):
+        """Periodically re-sync live call/queue state from Asterisk."""
+        while self.running:
+            try:
+                await asyncio.sleep(STATE_RECONCILE_INTERVAL)
+                if not self.running or not self.connected:
+                    continue
+                changed = await self.reconcile_live_state()
+                if not changed:
+                    continue
+                for cb in self._reconcile_callbacks:
+                    try:
+                        await cb()
+                    except Exception as e:
+                        log.warning("Reconcile callback failed: %s", e)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log.warning("AMI live-state reconcile failed: %s", e)
+
     async def disconnect(self):
         """Async disconnect from AMI server."""
         self.running = False
@@ -416,6 +492,14 @@ class AMIExtensionsMonitor:
             except asyncio.CancelledError:
                 pass
             self._reconnect_task = None
+
+        if self._reconcile_task and not self._reconcile_task.done():
+            self._reconcile_task.cancel()
+            try:
+                await self._reconcile_task
+            except asyncio.CancelledError:
+                pass
+            self._reconcile_task = None
         
         if self._event_task and not self._event_task.done():
             self._event_task.cancel()
@@ -768,7 +852,7 @@ class AMIExtensionsMonitor:
                             return ch
         return None
 
-    async def sync_active_calls(self) -> Dict[str, Dict]:
+    async def sync_active_calls(self, *, quiet: bool = False) -> Dict[str, Dict]:
         # Use _send_action_with_events to get all Status events until StatusComplete
         resp = await self._send_action_with_events('Status', complete_event='StatusComplete')
         if not resp:
@@ -879,7 +963,8 @@ class AMIExtensionsMonitor:
                     self.queues[queue]['calls_waiting'] = waiting_count
         self.ch2uniqueid = new_ch2uniqueid
 
-        log.info(f"✅ Synced: {len(self.active_calls)} active call(s)")
+        if not quiet:
+            log.info(f"✅ Synced: {len(self.active_calls)} active call(s)")
         return self.active_calls
 
     # ------------------------------------------------------------------
@@ -2966,7 +3051,7 @@ class AMIExtensionsMonitor:
         """Unpause a queue member. Returns (success, message)."""
         return await self.queue_pause(queue, interface, paused=False)
 
-    async def sync_queue_status(self):
+    async def sync_queue_status(self, *, quiet: bool = False):
         """Sync queue status by querying AMI - populates self.queues, self.queue_members, and self.queue_entries."""
         # Get queue summary first
         summary = await self.get_queue_summary()
@@ -3108,7 +3193,11 @@ class AMIExtensionsMonitor:
                     self.queues[q].get('members', {}).pop(iface, None)
                 log.info("Dropped invalid queue interface %r (%s)", iface, mkey)
         
-        log.info(f"Synced {len(self.queues)} queues, {len(self.queue_members)} members, {len(self.queue_entries)} waiting callers")
+        if not quiet:
+            log.info(
+                f"Synced {len(self.queues)} queues, {len(self.queue_members)} members, "
+                f"{len(self.queue_entries)} waiting callers"
+            )
     
     def _add_queue_member(self, item: dict):
         """Helper to add a queue member from sync data. Returns member_key or None if rejected."""
