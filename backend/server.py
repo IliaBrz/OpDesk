@@ -4304,6 +4304,15 @@ def _analytics_scope(current_user: dict):
     return allowed_queues, allowed_agents
 
 
+async def _analytics_run(fn, /, *args, **kwargs):
+    """Run sync analytics MySQL/Python work off the asyncio event loop.
+
+    Heavy CDR scans must not block AMI/WebSocket/other HTTP handlers in the
+    single uvicorn process — same pattern as call-log and blacklist.
+    """
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
 @app.get("/api/analytics/overview")
 async def analytics_overview(
     date_from: Optional[str] = None,
@@ -4316,11 +4325,15 @@ async def analytics_overview(
     """
     try:
         allowed_queues, allowed_agents = _analytics_scope(current_user)
-        thresholds = analytics_module.get_sla_thresholds()
-        fcr_cfg = analytics_module.get_fcr_settings()
-        return analytics_module.compute_executive_kpis(
-            date_from, date_to, allowed_queues, allowed_agents, thresholds, fcr_cfg
-        )
+
+        def _run():
+            thresholds = analytics_module.get_sla_thresholds()
+            fcr_cfg = analytics_module.get_fcr_settings()
+            return analytics_module.compute_executive_kpis(
+                date_from, date_to, allowed_queues, allowed_agents, thresholds, fcr_cfg
+            )
+
+        return await _analytics_run(_run)
     except HTTPException:
         raise
     except Exception as e:
@@ -4337,11 +4350,15 @@ async def analytics_queue_performance(
     """Per-queue KPI table. Roles: admin, supervisor."""
     try:
         allowed_queues, _ = _analytics_scope(current_user)
-        thresholds = analytics_module.get_sla_thresholds()
-        fcr_cfg = analytics_module.get_fcr_settings()
-        return {"queues": analytics_module.compute_queue_performance(
-            date_from, date_to, allowed_queues, thresholds, fcr_cfg
-        )}
+
+        def _run():
+            thresholds = analytics_module.get_sla_thresholds()
+            fcr_cfg = analytics_module.get_fcr_settings()
+            return {"queues": analytics_module.compute_queue_performance(
+                date_from, date_to, allowed_queues, thresholds, fcr_cfg
+            )}
+
+        return await _analytics_run(_run)
     except HTTPException:
         raise
     except Exception as e:
@@ -4358,10 +4375,14 @@ async def analytics_agent_performance(
     """Per-agent KPI table with 7-day trend. Roles: admin, supervisor."""
     try:
         _, allowed_agents = _analytics_scope(current_user)
-        thresholds = analytics_module.get_sla_thresholds()
-        return {"agents": analytics_module.compute_agent_performance(
-            date_from, date_to, allowed_agents, thresholds
-        )}
+
+        def _run():
+            thresholds = analytics_module.get_sla_thresholds()
+            return {"agents": analytics_module.compute_agent_performance(
+                date_from, date_to, allowed_agents, thresholds
+            )}
+
+        return await _analytics_run(_run)
     except HTTPException:
         raise
     except Exception as e:
@@ -4380,7 +4401,9 @@ async def analytics_agent_adherence(
     Roles: admin, supervisor."""
     try:
         _, allowed_agents = _analytics_scope(current_user)
-        return analytics_module.compute_agent_adherence(date_from, date_to, allowed_agents)
+        return await _analytics_run(
+            analytics_module.compute_agent_adherence, date_from, date_to, allowed_agents
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -4416,7 +4439,9 @@ async def analytics_agent_adherence_export(
 
     try:
         _, allowed_agents = _analytics_scope(current_user)
-        result = analytics_module.compute_agent_adherence(date_from, date_to, allowed_agents)
+        result = await _analytics_run(
+            analytics_module.compute_agent_adherence, date_from, date_to, allowed_agents
+        )
         agents = result.get('agents', [])
 
         generated_at = datetime.now()
@@ -4504,7 +4529,9 @@ async def analytics_heatmap(
     """7×24 call volume heatmap matrix. Roles: admin, supervisor."""
     try:
         allowed_queues, _ = _analytics_scope(current_user)
-        return analytics_module.compute_hourly_heatmap(date_from, date_to, allowed_queues)
+        return await _analytics_run(
+            analytics_module.compute_hourly_heatmap, date_from, date_to, allowed_queues
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -4521,7 +4548,13 @@ async def analytics_trend(
     """Daily volume trend (total / answered / abandoned). Roles: admin, supervisor."""
     try:
         allowed_queues, allowed_agents = _analytics_scope(current_user)
-        return {"trend": analytics_module.compute_volume_trend(date_from, date_to, allowed_queues, allowed_agents)}
+
+        def _run():
+            return {"trend": analytics_module.compute_volume_trend(
+                date_from, date_to, allowed_queues, allowed_agents
+            )}
+
+        return await _analytics_run(_run)
     except HTTPException:
         raise
     except Exception as e:
@@ -4544,19 +4577,25 @@ async def analytics_drilldown(
     """Paginated drilldown with analytics fields (wait_secs, sla_met). Roles: admin, supervisor."""
     try:
         allowed_queues, allowed_agents = _analytics_scope(current_user)
-        thresholds = analytics_module.get_sla_thresholds()
-        return analytics_module.compute_drilldown(
-            date_from, date_to,
-            queue_ext=queue,
-            agent_ext=agent,
-            direction=direction,
-            disposition_filter=disposition,
-            page=max(1, page),
-            page_size=min(200, max(1, page_size)),
-            allowed_queues=allowed_queues,
-            allowed_agents=allowed_agents,
-            sla_thresholds=thresholds,
-        )
+        page_n = max(1, page)
+        size_n = min(200, max(1, page_size))
+
+        def _run():
+            thresholds = analytics_module.get_sla_thresholds()
+            return analytics_module.compute_drilldown(
+                date_from, date_to,
+                queue_ext=queue,
+                agent_ext=agent,
+                direction=direction,
+                disposition_filter=disposition,
+                page=page_n,
+                page_size=size_n,
+                allowed_queues=allowed_queues,
+                allowed_agents=allowed_agents,
+                sla_thresholds=thresholds,
+            )
+
+        return await _analytics_run(_run)
     except HTTPException:
         raise
     except Exception as e:
@@ -4577,14 +4616,20 @@ async def analytics_queue_abandonment(
     """Abandoned queue callers aggregated by Caller+Destination. Roles: admin, supervisor."""
     try:
         allowed_queues, _ = _analytics_scope(current_user)
-        return analytics_module.compute_queue_abandonment(
-            date_from, date_to,
-            queue_ext=queue,
-            disposition_filter=disposition,
-            page=max(1, page),
-            page_size=min(200, max(1, page_size)),
-            allowed_queues=allowed_queues,
-        )
+        page_n = max(1, page)
+        size_n = min(200, max(1, page_size))
+
+        def _run():
+            return analytics_module.compute_queue_abandonment(
+                date_from, date_to,
+                queue_ext=queue,
+                disposition_filter=disposition,
+                page=page_n,
+                page_size=size_n,
+                allowed_queues=allowed_queues,
+            )
+
+        return await _analytics_run(_run)
     except HTTPException:
         raise
     except Exception as e:
@@ -4607,14 +4652,18 @@ async def analytics_queue_abandonment_export(
 
     try:
         allowed_queues, _ = _analytics_scope(current_user)
-        result = analytics_module.compute_queue_abandonment(
-            date_from, date_to,
-            queue_ext=queue,
-            disposition_filter=disposition,
-            page=1,
-            page_size=100000,
-            allowed_queues=allowed_queues,
-        )
+
+        def _fetch():
+            return analytics_module.compute_queue_abandonment(
+                date_from, date_to,
+                queue_ext=queue,
+                disposition_filter=disposition,
+                page=1,
+                page_size=100000,
+                allowed_queues=allowed_queues,
+            )
+
+        result = await _analytics_run(_fetch)
         rows = result.get('rows', [])
         date_label = f"{date_from or 'all'}_{date_to or 'all'}"
         headers_row = [
@@ -4689,19 +4738,23 @@ async def analytics_export(
 
     try:
         allowed_queues, allowed_agents = _analytics_scope(current_user)
-        thresholds = analytics_module.get_sla_thresholds()
-        result = analytics_module.compute_drilldown(
-            date_from, date_to,
-            queue_ext=queue,
-            agent_ext=agent,
-            direction=direction,
-            disposition_filter=disposition,
-            page=1,
-            page_size=100000,
-            allowed_queues=allowed_queues,
-            allowed_agents=allowed_agents,
-            sla_thresholds=thresholds,
-        )
+
+        def _fetch():
+            thresholds = analytics_module.get_sla_thresholds()
+            return analytics_module.compute_drilldown(
+                date_from, date_to,
+                queue_ext=queue,
+                agent_ext=agent,
+                direction=direction,
+                disposition_filter=disposition,
+                page=1,
+                page_size=100000,
+                allowed_queues=allowed_queues,
+                allowed_agents=allowed_agents,
+                sla_thresholds=thresholds,
+            )
+
+        result = await _analytics_run(_fetch)
         calls = result.get('calls', [])
         date_label = f"{date_from or 'all'}_{date_to or 'all'}"
 
@@ -4766,12 +4819,17 @@ async def get_analytics_settings(current_user: dict = Depends(get_current_user))
     """Get SLA thresholds and FCR config. Roles: admin only."""
     if current_user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin only")
-    return {
-        "sla_thresholds": analytics_module.get_sla_thresholds(),
-        "sla_default_secs": analytics_module.get_sla_default_secs(),
-        "fcr_window_days": analytics_module.get_fcr_settings().get('window_days', 7),
-        "short_abandon_secs": analytics_module.get_fcr_settings().get('short_abandon_secs', 5),
-    }
+
+    def _run():
+        fcr = analytics_module.get_fcr_settings()
+        return {
+            "sla_thresholds": analytics_module.get_sla_thresholds(),
+            "sla_default_secs": analytics_module.get_sla_default_secs(),
+            "fcr_window_days": fcr.get('window_days', 7),
+            "short_abandon_secs": fcr.get('short_abandon_secs', 5),
+        }
+
+    return await _analytics_run(_run)
 
 
 @app.post("/api/analytics/settings")
@@ -4783,18 +4841,21 @@ async def save_analytics_settings(
     if current_user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin only")
     try:
-        if 'sla_thresholds' in body:
-            analytics_module.save_sla_thresholds(body['sla_thresholds'])
-        if 'sla_default_secs' in body:
-            from db_manager import set_setting as db_set_setting
-            db_set_setting('SLA_DEFAULT_SECS', str(int(body['sla_default_secs'])))
-        if 'fcr_window_days' in body or 'short_abandon_secs' in body:
-            cur = analytics_module.get_fcr_settings()
-            analytics_module.save_fcr_settings(
-                window_days=int(body.get('fcr_window_days', cur['window_days'])),
-                short_abandon_secs=int(body.get('short_abandon_secs', cur['short_abandon_secs'])),
-            )
-        return {"ok": True}
+        def _run():
+            if 'sla_thresholds' in body:
+                analytics_module.save_sla_thresholds(body['sla_thresholds'])
+            if 'sla_default_secs' in body:
+                from db_manager import set_setting as db_set_setting
+                db_set_setting('SLA_DEFAULT_SECS', str(int(body['sla_default_secs'])))
+            if 'fcr_window_days' in body or 'short_abandon_secs' in body:
+                cur = analytics_module.get_fcr_settings()
+                analytics_module.save_fcr_settings(
+                    window_days=int(body.get('fcr_window_days', cur['window_days'])),
+                    short_abandon_secs=int(body.get('short_abandon_secs', cur['short_abandon_secs'])),
+                )
+            return {"ok": True}
+
+        return await _analytics_run(_run)
     except Exception as e:
         log.error(f"analytics settings save error: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
