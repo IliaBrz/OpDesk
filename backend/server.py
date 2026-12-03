@@ -1278,6 +1278,13 @@ async def lifespan(app: FastAPI):
 
     monitor.register_reconnect_callback(_on_ami_session_restored)
 
+    async def _on_ami_state_reconciled():
+        """Push pruned/updated live state to WS clients after periodic AMI sync."""
+        if bridge:
+            await bridge.broadcast_state_now()
+
+    monitor.register_reconcile_callback(_on_ami_state_reconciled)
+
     # Retry loop — needed when SIP TLS startup restarts Asterisk right before we connect
     _ami_connected = False
     for _attempt in range(1, 11):
@@ -1295,6 +1302,7 @@ async def lifespan(app: FastAPI):
         log.error("Failed to connect to AMI — reconnect loop will keep trying")
 
     monitor.start_reconnect_loop()
+    monitor.start_reconcile_loop()
     yield
     
     # Shutdown
