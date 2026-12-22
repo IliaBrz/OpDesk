@@ -79,7 +79,8 @@ def _opdesk_config():
 @contextmanager
 def _opdesk_db(write=False):
     """Context manager: open OpDesk DB, yield cursor, commit on success (if write=True), always close."""
-    conn = mysql.connector.connect(**_opdesk_config())
+    from db_manager import connect_db
+    conn = connect_db(_opdesk_config())
     cursor = conn.cursor(dictionary=True)
     try:
         yield cursor
@@ -93,7 +94,8 @@ def _opdesk_db(write=False):
 @contextmanager
 def _cdr_db():
     """Context manager: open CDR DB, yield dict cursor, always close."""
-    conn = mysql.connector.connect(**_cdr_config())
+    from db_manager import connect_db
+    conn = connect_db(_cdr_config())
     cursor = conn.cursor(dictionary=True)
     try:
         yield cursor
