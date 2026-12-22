@@ -3584,7 +3584,7 @@ def init_blacklist_table() -> None:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS blacklist (
@@ -3670,7 +3670,7 @@ def list_blacklist(
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         clauses: list = []
         params: list = []
@@ -3720,7 +3720,7 @@ def get_blacklist_entry(entry_id: int) -> Optional[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT b.id, b.number, b.reason, b.comment, b.inbound, b.outbound, "
@@ -3747,7 +3747,7 @@ def find_active_blacklist(number: str) -> Optional[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, number, reason, inbound, outbound, unblock_at "
@@ -3773,7 +3773,7 @@ def is_number_blocked(number: str, direction: str) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             f"SELECT 1 FROM blacklist WHERE number=%s AND unblock_at > NOW() AND `{col}`=1 LIMIT 1",
@@ -3802,7 +3802,7 @@ def create_blacklist_entry(
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         # Drop any already-expired rows for this number so the table stays clean
         # even if the prune cron has not run yet.
@@ -3863,7 +3863,7 @@ def update_blacklist_entry(
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             f"UPDATE blacklist SET {', '.join(fields)} WHERE id=%s",
@@ -3895,7 +3895,7 @@ def review_blacklist_entry(
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE blacklist SET reason=%s, comment=%s, inbound=%s, outbound=%s, unblock_at=%s, "
@@ -3921,7 +3921,7 @@ def delete_blacklist_entry(entry_id: int) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM blacklist WHERE id=%s", (entry_id,))
         conn.commit()
@@ -3939,7 +3939,7 @@ def prune_expired_blacklist() -> int:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM blacklist WHERE unblock_at <= NOW()")
         conn.commit()
