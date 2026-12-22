@@ -13,7 +13,6 @@ import json
 import logging
 import os
 import re
-import socket
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 from typing import Dict, Set, Optional
@@ -38,7 +37,7 @@ from api import AppError, PageParams, codes, encode_cursor, install_contract, re
 from ami import AMIExtensionsMonitor, _format_duration, DIALPLAN_CTX, normalize_interface
 from db_manager import (
     get_extensions_from_db, get_extension_names_from_db, get_queue_names_from_db, init_settings_table,
-    get_setting, set_setting, get_all_settings, authenticate_user, get_call_log_count_from_db, get_call_notifications_from_db, get_call_notification_by_id, update_call_notification_status,
+    get_setting, set_setting, delete_setting, get_all_settings, authenticate_user, get_call_log_count_from_db, get_call_notifications_from_db, get_call_notification_by_id, update_call_notification_status,
     get_cdr_by_linkedid,
     get_all_users, get_user_by_id, get_user_webrtc_credentials, create_user as db_create_user, update_user as db_update_user,
     delete_user as db_delete_user, get_user_agents_and_queues, get_agent_login_queues, get_user_group_ids, set_user_groups,get_groups_list, get_group,
@@ -130,6 +129,31 @@ def _parse_ice_url(spec: str) -> Optional[dict]:
     if user is not None:
         return {"urls": urls, "username": user, "credential": password or ""}
     return {"urls": urls}
+
+
+def resolve_webrtc_pbx_server(request: Request) -> str:
+    """
+    SIP WebSocket URL for the softphone, from WEBRTC_PBX_SERVER in backend/.env.
+
+    Empty or the legacy direct-Asterisk default (port 8089) → derive
+    wss://<request-host>/sip-ws. A bare-IP URL is rewritten to OPDESK_DOMAIN
+    when that domain is set, because the TLS cert is issued for the domain.
+    """
+    stored = (os.getenv("WEBRTC_PBX_SERVER") or "").strip()
+    if not stored or re.match(r'^wss?://[^:/]+:8089/ws$', stored):
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+        host = host.split(",")[0].strip()
+        server = f"wss://{host}/sip-ws" if host else stored
+    else:
+        server = stored
+
+    domain = os.getenv("OPDESK_DOMAIN", "").strip()
+    if domain and server:
+        m = re.match(r'^(wss?://)\d{1,3}(?:\.\d{1,3}){3}(:\d+)?(/.*)?$', server)
+        if m:
+            scheme, port, path = m.group(1), m.group(2) or "", m.group(3) or "/sip-ws"
+            server = f"{scheme}{domain}{port}{path}"
+    return server
 
 
 def get_ice_servers() -> list:
@@ -453,23 +477,6 @@ class SipTracer:
 
 sip_tracer = SipTracer(ami_event_buffer, ASTERISK_LOG_FILE)
 
-
-def detect_local_ip() -> str:
-    """
-    Best-effort detection of the local IPv4 address to use for WebRTC defaults.
-    Falls back to loopback if detection fails.
-    """
-    try:
-        # This does not send traffic; it just forces the OS to pick a default
-        # outbound interface so we can read its local address.
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except Exception:
-        try:
-            return socket.gethostbyname(socket.gethostname())
-        except Exception:
-            return "127.0.0.1"
 
 
 def log_startup_summary(monitor: AMIExtensionsMonitor):
@@ -1148,10 +1155,6 @@ async def lifespan(app: FastAPI):
     # Expire blacklist rows on a timer (independent of AMI)
     asyncio.create_task(_blacklist_prune_loop())
 
-    # WebRTC default host: prefer the configured public domain (its TLS cert matches); otherwise
-    # fall back to the detected local IP. Can be overridden via settings/UI.
-    webrtc_host = os.getenv("OPDESK_DOMAIN", "").strip() or detect_local_ip()
-
     # Initialize default settings if they don't exist
     default_settings = {
         'SIP_TLS_ENABLED': 'false',
@@ -1184,7 +1187,6 @@ async def lifespan(app: FastAPI):
         'CRM_LOOKUP_TTL_HOURS': '24',
         'WEBHOOK_LOG_RETENTION_DAYS': '30',
         'CLICK_TO_CALL_CONTEXT': 'from-internal',
-        'WEBRTC_PBX_SERVER': f'wss://{webrtc_host}/sip-ws',
     }
 
     for key, default_value in default_settings.items():
@@ -1192,6 +1194,21 @@ async def lifespan(app: FastAPI):
         if current_value is None or current_value == '':
             set_setting(key, default_value)
             log.info(f"Initialized default setting: {key}={default_value}")
+
+    # WEBRTC_PBX_SERVER lives in backend/.env; drop any leftover DB copy.
+    legacy_webrtc = get_setting("WEBRTC_PBX_SERVER")
+    if legacy_webrtc is not None:
+        delete_setting("WEBRTC_PBX_SERVER")
+        env_webrtc = (os.getenv("WEBRTC_PBX_SERVER") or "").strip()
+        if env_webrtc:
+            log.info("Removed WEBRTC_PBX_SERVER from database; using backend/.env")
+        else:
+            log.warning(
+                "WEBRTC_PBX_SERVER was stored in the database (%s). "
+                "Set WEBRTC_PBX_SERVER in backend/.env; until then the softphone "
+                "derives wss://<host>/sip-ws from the request.",
+                legacy_webrtc,
+            )
 
     # Rewrite retired catalog names before any sync config is read.
     _migrate_crm_sync_fields()
@@ -1681,30 +1698,11 @@ async def ui_config():
 @app.get("/api/webrtc/config")
 async def webrtc_config(request: Request, current_user: dict = Depends(get_current_user)):
     """
-    Return WebRTC softphone config for the current user: PBX WebSocket server URL (from settings),
-    user extension and extension_secret (from DB). Used by the React softphone to register with SIP.js.
+    Return WebRTC softphone config for the current user: PBX WebSocket server URL
+    (from WEBRTC_PBX_SERVER in backend/.env), user extension and extension_secret
+    (from DB). Used by the React softphone to register with SIP.js.
     """
-    stored = (get_setting("WEBRTC_PBX_SERVER", os.getenv("WEBRTC_PBX_SERVER", "")) or "").strip()
-    # When the stored value is empty or still the legacy direct-Asterisk default (port 8089),
-    # compute the URL from the request host so it works on any hostname without reconfiguration.
-    import re
-    if not stored or re.match(r'^wss?://[^:/]+:8089/ws$', stored):
-        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
-        host = host.split(",")[0].strip()
-        server = f"wss://{host}/sip-ws" if host else stored
-    else:
-        server = stored
-
-    # If the resulting URL points at a raw IP but a domain is configured, rewrite the host to
-    # the domain. The Let's Encrypt cert is issued for the domain only, so a wss:// connection to
-    # the bare IP fails the TLS handshake (browser reports WebSocket close code 1015). Applying this
-    # to the final URL fixes both auto-detected hosts and stale IP-based values saved in settings.
-    domain = os.getenv("OPDESK_DOMAIN", "").strip()
-    if domain and server:
-        m = re.match(r'^(wss?://)\d{1,3}(?:\.\d{1,3}){3}(:\d+)?(/.*)?$', server)
-        if m:
-            scheme, port, path = m.group(1), m.group(2) or "", m.group(3) or "/sip-ws"
-            server = f"{scheme}{domain}{port}{path}"
+    server = resolve_webrtc_pbx_server(request)
     creds = get_user_webrtc_credentials(current_user["id"])
     ice_servers = get_ice_servers()
     if not creds:
@@ -4531,6 +4529,11 @@ async def save_settings(settings_data: dict, current_user: dict = Depends(requir
         failed_settings = []
         
         for key, value in settings_data.items():
+            # WebRTC PBX URL is configured in backend/.env, not in OpDesk_settings.
+            if key == "WEBRTC_PBX_SERVER":
+                failed_settings.append(key)
+                log.warning("Refusing to save WEBRTC_PBX_SERVER to the database; set it in backend/.env")
+                continue
             # Convert value to string if it's not already
             value_str = str(value) if value is not None else ''
             if set_setting(key, value_str):

@@ -1341,6 +1341,23 @@ def get_setting(key: str, default: str = None) -> str:
         return default
 
 
+def delete_setting(key: str) -> bool:
+    """Remove a setting row. Returns True if the delete ran (row may already be absent)."""
+    config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
+    try:
+        init_settings_table()
+        conn = mysql.connector.connect(**config)
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM OpDesk_settings WHERE setting_key = %s", (key,))
+        conn.commit()
+        cursor.close()
+        conn.close()
+        return True
+    except Error as e:
+        log.error(f"❌ Failed to delete setting {key}: {e}")
+        return False
+
+
 def set_setting(key: str, value: str) -> bool:
     """
     Set a setting value in the OpDesk database.

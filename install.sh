@@ -1006,6 +1006,14 @@ AMI_CONTEXT=$(_env_preserve AMI_CONTEXT "ext-local")
 # Default UI language (en, ar, es, pt, ru)
 OPDESK_DEFAULT_LOCALE=$(_env_preserve OPDESK_DEFAULT_LOCALE "en")
 
+# SIP WebSocket URL for the WebRTC softphone. Preserve an existing value;
+# otherwise default to the Nginx path when a public domain is configured.
+_webrtc_default=""
+if [ -n "$OPDESK_DOMAIN" ]; then
+    _webrtc_default="wss://${OPDESK_DOMAIN}/sip-ws"
+fi
+WEBRTC_PBX_SERVER=$(_env_preserve WEBRTC_PBX_SERVER "$_webrtc_default")
+
 # WebRTC ICE servers (STUN/TURN); empty = Google public STUN defaults
 OPDESK_ICE_SERVERS=$(_env_preserve OPDESK_ICE_SERVERS "")
 
@@ -1047,6 +1055,9 @@ CORS_ALLOWED_ORIGINS=$CORS_ORIGINS
 
 # Default UI language for first-time visitors (en, ar, es, pt, ru)
 OPDESK_DEFAULT_LOCALE=$OPDESK_DEFAULT_LOCALE
+
+# SIP WebSocket URL for the WebRTC softphone; empty = derive wss://<host>/sip-ws
+WEBRTC_PBX_SERVER=$WEBRTC_PBX_SERVER
 
 # WebRTC ICE servers (STUN/TURN); empty = Google public STUN defaults
 OPDESK_ICE_SERVERS=$OPDESK_ICE_SERVERS

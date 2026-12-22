@@ -404,7 +404,7 @@ export function Softphone({ presence = null }: { presence?: AgentPresence | null
       })()}
       {!config?.server?.trim() && !configLoading && (
         <p className="softphone-hint">
-          Admin: set <strong>WEBRTC_PBX_SERVER</strong> in Settings.
+          Admin: set <strong>WEBRTC_PBX_SERVER</strong> in backend/.env.
         </p>
       )}
       {config?.server?.trim() && (!config?.extension?.trim() || !config?.extension_secret?.trim()) && !configLoading && (

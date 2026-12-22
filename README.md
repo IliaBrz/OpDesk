@@ -133,7 +133,7 @@ The installer enables `opdesk.service`, so OpDesk starts on boot and restarts on
 
 ## Configuration
 
-Runtime configuration lives in `backend/.env`; see [`.env.example`](.env.example) for the annotated list. Everything an operator changes day to day is in the web UI under **Settings**:
+Runtime configuration lives in `backend/.env`; see [`.env.example`](.env.example) for the annotated list. The WebRTC PBX WebSocket URL (`WEBRTC_PBX_SERVER`) is set there, not in the database. Everything an operator changes day to day is in the web UI under **Settings**:
 
 | Sub-tab | What it configures |
 |---|---|
