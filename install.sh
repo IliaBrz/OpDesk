@@ -843,6 +843,13 @@ map \$http_sec_websocket_protocol \$root_proxy {
     default "http://127.0.0.1:8765";
 }
 
+# Asterisk HTTP/WS ignores or stalls when Host is the public OpDesk domain.
+# SIP upgrades must send the Asterisk bind address; the app keeps the browser Host.
+map \$http_sec_websocket_protocol \$backend_host {
+    "sip"   "127.0.0.1:8088";
+    default \$host;
+}
+
 server {
     listen $NGINX_HTTPS_PORT ssl http2;
     listen [::]:$NGINX_HTTPS_PORT ssl http2;
@@ -860,7 +867,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header   Upgrade           \$http_upgrade;
         proxy_set_header   Connection        \$connection_upgrade;
-        proxy_set_header   Host              \$host;
+        proxy_set_header   Host              \$backend_host;
         proxy_set_header   X-Forwarded-For   \$proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto \$scheme;
         proxy_set_header   X-Forwarded-Host  \$host;
@@ -872,7 +879,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header   Upgrade           \$http_upgrade;
         proxy_set_header   Connection        \$connection_upgrade;
-        proxy_set_header   Host              \$host;
+        proxy_set_header   Host              127.0.0.1:8088;
         proxy_set_header   X-Forwarded-For   \$proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto \$scheme;
         proxy_set_header   X-Forwarded-Host  \$host;
@@ -884,7 +891,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header   Upgrade           \$http_upgrade;
         proxy_set_header   Connection        \$connection_upgrade;
-        proxy_set_header   Host              \$host;
+        proxy_set_header   Host              \$backend_host;
         proxy_set_header   X-Forwarded-For   \$proxy_add_x_forwarded_for;
         proxy_set_header   X-Forwarded-Proto \$scheme;
         proxy_set_header   X-Forwarded-Host  \$host;
