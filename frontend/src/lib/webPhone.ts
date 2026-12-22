@@ -16,6 +16,7 @@ import {
 import type { UserAgentOptions } from 'sip.js';
 import type { InviterOptions } from 'sip.js';
 import type { InvitationAcceptOptions } from 'sip.js';
+import type { SessionDescriptionHandlerFactory } from 'sip.js';
 import { rlog, remoteLogEnabled } from './remoteLog';
 import { computeCallStats, type CallStats } from './callStats';
 
@@ -75,6 +76,42 @@ function parseDomain(server: string): string {
   if (domain.includes('/')) domain = domain.split('/')[0];
   if (domain.includes(':')) domain = domain.split(':')[0];
   return domain;
+}
+
+/**
+ * RFC 8122 hash-func is case-insensitive, but some SIP stacks only accept
+ * lowercase. Asterisk emits `a=fingerprint:SHA-256`; rewrite the algorithm
+ * token to `sha-256` (and any other hash-func to lowercase).
+ */
+export function lowercaseSdpFingerprintAlgorithm(sdp: string): string {
+  return sdp.replace(
+    /^a=fingerprint:([^\s]+)/gim,
+    (_line, algo: string) => `a=fingerprint:${algo.toLowerCase()}`
+  );
+}
+
+/** Apply fingerprint lowercasing to every local and remote SDP on a session. */
+function withLowercaseFingerprint(
+  factory: SessionDescriptionHandlerFactory
+): SessionDescriptionHandlerFactory {
+  return (session, options) => {
+    const sdh = factory(session, options);
+    const getDescription = sdh.getDescription.bind(sdh);
+    const setDescription = sdh.setDescription.bind(sdh);
+
+    sdh.getDescription = async (opts, modifiers) => {
+      const result = await getDescription(opts, modifiers);
+      return {
+        ...result,
+        body: lowercaseSdpFingerprintAlgorithm(result.body),
+      };
+    };
+
+    sdh.setDescription = (sdp, opts, modifiers) =>
+      setDescription(lowercaseSdpFingerprintAlgorithm(sdp), opts, modifiers);
+
+    return sdh;
+  };
 }
 
 export class WebPhone {
@@ -451,11 +488,13 @@ export class WebPhone {
               }
             }
           : undefined,
-        sessionDescriptionHandlerFactory: Web.defaultSessionDescriptionHandlerFactory(
-          // SIP.js 0.21 ignores any mediaStream passed in invite options and always
-          // calls this factory. Reuse our pre-acquired stream (with preferred mute
-          // already applied) so the PeerConnection never gets a fresh unmuted mic.
-          (constraints) => this.acquireLocalStream(constraints)
+        sessionDescriptionHandlerFactory: withLowercaseFingerprint(
+          Web.defaultSessionDescriptionHandlerFactory(
+            // SIP.js 0.21 ignores any mediaStream passed in invite options and always
+            // calls this factory. Reuse our pre-acquired stream (with preferred mute
+            // already applied) so the PeerConnection never gets a fresh unmuted mic.
+            (constraints) => this.acquireLocalStream(constraints)
+          )
         ),
         sessionDescriptionHandlerFactoryOptions: {
           peerConnectionConfiguration: this.peerConnectionConfiguration,
