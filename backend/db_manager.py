@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 from typing import Any, Dict, Optional, List, Tuple
 from dotenv import load_dotenv
 
@@ -43,6 +44,156 @@ def get_db_config(password,database):
     }
 
 
+# One pool per database. A new TCP session to the PBX pays the overlay
+# first-byte delay; pooled connections skip that on every later query.
+# Connections are opened on demand, up to DB_POOL_SIZE.
+_POOLS: Dict[tuple, Any] = {}
+_POOL_LOCK = threading.Lock()
+_POOL_SIZE = max(1, int(os.getenv('DB_POOL_SIZE', '16')))
+
+
+class _PooledConnection:
+    """Proxy whose close() returns the real connection to the pool."""
+
+    def __init__(self, conn, pool: '_ConnectionPool'):
+        self._conn = conn
+        self._pool = pool
+        self._returned = False
+
+    def close(self):
+        if self._returned:
+            return
+        self._returned = True
+        self._pool.release(self._conn)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class _ConnectionPool:
+    def __init__(self, config: dict, size: int):
+        self._config = dict(config)
+        self._config.setdefault('connection_timeout', 10)
+        self._size = size
+        self._idle = []
+        self._created = 0
+        self._lock = threading.Lock()
+        self._available = threading.Condition(self._lock)
+
+    def _new_connection(self):
+        return mysql.connector.connect(**self._config)
+
+    def get_connection(self):
+        failures = 0
+        while failures < 3:
+            conn = None
+            create = False
+            reused = False
+            with self._available:
+                if self._idle:
+                    conn = self._idle.pop()
+                    reused = True
+                elif self._created < self._size:
+                    self._created += 1
+                    create = True
+                else:
+                    self._available.wait(timeout=10)
+                    continue
+            if create:
+                try:
+                    conn = self._new_connection()
+                except Exception:
+                    with self._available:
+                        self._created -= 1
+                        self._available.notify()
+                    raise
+            try:
+                if reused:
+                    conn.ping(reconnect=True, attempts=1, delay=0)
+            except Error:
+                failures += 1
+                try:
+                    conn.close()
+                except Error:
+                    pass
+                with self._available:
+                    self._created = max(0, self._created - 1)
+                    self._available.notify()
+                continue
+            return _PooledConnection(conn, self)
+        raise Error("MySQL connection pool could not obtain a live connection")
+
+    def release(self, conn) -> None:
+        try:
+            if conn.is_connected():
+                if getattr(conn, 'in_transaction', False):
+                    conn.rollback()
+                with self._available:
+                    self._idle.append(conn)
+                    self._available.notify()
+                return
+        except Error:
+            pass
+        try:
+            conn.close()
+        except Error:
+            pass
+        with self._available:
+            self._created = max(0, self._created - 1)
+            self._available.notify()
+
+# Settings are read on almost every request. Cache the whole table and drop
+# the cache when a setting is written.
+_settings_cache: Optional[Dict[str, Optional[str]]] = None
+_settings_lock = threading.Lock()
+
+
+def connect_db(config: dict):
+    """Return a pooled MySQL connection. close() gives it back to the pool."""
+    key = (
+        config.get('host') or 'localhost',
+        int(config.get('port') or 3306),
+        config.get('user') or '',
+        config.get('database') or '',
+    )
+    with _POOL_LOCK:
+        pool = _POOLS.get(key)
+        if pool is None:
+            pool = _ConnectionPool(config, _POOL_SIZE)
+            _POOLS[key] = pool
+    return pool.get_connection()
+
+
+def _invalidate_settings_cache() -> None:
+    global _settings_cache
+    with _settings_lock:
+        _settings_cache = None
+
+
+def _load_settings_cache() -> Dict[str, Optional[str]]:
+    """Load every setting once. Caller must hold _settings_lock."""
+    global _settings_cache
+    if _settings_cache is not None:
+        return _settings_cache
+    config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
+    loaded: Dict[str, Optional[str]] = {}
+    conn = None
+    cursor = None
+    try:
+        conn = connect_db(config)
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("SELECT setting_key, setting_value FROM OpDesk_settings")
+        for row in cursor.fetchall():
+            loaded[row['setting_key']] = row['setting_value']
+        _settings_cache = loaded
+        return _settings_cache
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
 # Cache of optional CDR columns (FreePBX adds `did`; plain Asterisk may not).
 _cdr_column_cache: Dict[str, bool] = {}
 
@@ -57,7 +208,7 @@ def cdr_has_column(column: str) -> bool:
     conn = None
     try:
         config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_CDR', ''))
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "SELECT 1 FROM information_schema.COLUMNS "
@@ -95,7 +246,7 @@ def get_extensions_from_db():
     cursor = None
 
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
 
         # Try FreePBX users table first
@@ -133,7 +284,7 @@ def get_extension_names_from_db() -> dict:
     extension_names = {}
 
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
 
         # Try FreePBX users table first (name field)
@@ -178,7 +329,7 @@ def get_queue_names_from_db() -> dict:
     queue_names = {}
 
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
 
         # Try FreePBX users table first (name field)
@@ -209,7 +360,7 @@ def get_extension_secret_from_db(extension):
     secret = None
 
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
 
         try:
@@ -232,7 +383,7 @@ def _upsert_sip_keyword(extension: str, keyword: str, value: str) -> bool:
     """Insert or update a keyword row in the Asterisk sip table for an extension."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_NAME', 'asterisk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE sip SET data = %s WHERE id = %s AND keyword = %s",
@@ -266,7 +417,7 @@ def set_extension_name_in_pbx(extension: str, name: str) -> bool:
     """Update the display name for an extension in the Asterisk users table."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_NAME', 'asterisk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE users SET name = %s WHERE extension = %s",
@@ -287,7 +438,7 @@ def get_extensions_with_webrtc_from_users() -> list:
     seen = set()
     out = []
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT extension, name, COALESCE(webrtc, 'no') AS webrtc FROM users WHERE extension IS NOT NULL AND extension != '' ORDER BY extension"
@@ -328,7 +479,7 @@ def set_extension_webrtc(extension: str, enabled: bool, PBX: str) -> bool:
     # Enable/disable: OpDesk users.webrtc only
     opdesk_config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**opdesk_config)
+        conn = connect_db(opdesk_config)
         cursor = conn.cursor()
         cursor.execute("UPDATE users SET webrtc = %s WHERE extension = %s", (webrtc_val, ext))
         if cursor.rowcount == 0:
@@ -344,7 +495,7 @@ def set_extension_webrtc(extension: str, enabled: bool, PBX: str) -> bool:
 
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_NAME', 'asterisk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         updated = 0
 
@@ -433,7 +584,7 @@ def get_cdr_by_linkedid(linkedid):
     conn = None
     config = get_db_config(os.getenv('DB_PASSWORD', ''),os.getenv('DB_CDR', ''))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         # `sequence` orders the legs (origin -> final); uniqueid/linkedid identify
         # them. crm_identity_from_cdr collapses multi-leg calls using sequence, so
@@ -484,7 +635,7 @@ def get_call_log_from_db(limit: int = None, date: str = None,
     data = []
 
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
 
         # Push the date window INTO each GROUP BY linkedid subquery so they scan
@@ -736,7 +887,7 @@ def get_call_log_count_from_db(date: str = None,
     """
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_CDR', ''))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
 
         # Fast path: COUNT(DISTINCT linkedid) is orders of magnitude faster than
@@ -840,7 +991,7 @@ def insert_call_notification(
     """
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             """INSERT INTO call_notifications (extension, caller_from, queue, call_id, reason)
@@ -878,7 +1029,7 @@ def upsert_call_vad(
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             """INSERT INTO call_vad
@@ -915,7 +1066,7 @@ def get_call_vad_from_db(uniqueid: str) -> Optional[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT * FROM call_vad WHERE uniqueid = %s LIMIT 1",
@@ -944,7 +1095,7 @@ def get_call_notifications_from_db(
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     data = []
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         conditions = []
         params: List[Any] = []
@@ -974,7 +1125,7 @@ def get_call_notification_by_id(notification_id: int) -> Optional[dict]:
     """Get a single call notification by id. Returns None if not found."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, extension, caller_from, queue, status_flag, event_time, call_id, reason FROM call_notifications WHERE id = %s",
@@ -997,7 +1148,7 @@ def update_call_notification_status(notification_id: int, status_flag: str) -> b
         return False
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE call_notifications SET status_flag = %s WHERE id = %s",
@@ -1041,7 +1192,7 @@ def register_device_token(
         return False
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             """INSERT INTO device_tokens
@@ -1071,7 +1222,7 @@ def delete_device_token(token: str) -> bool:
         return False
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM device_tokens WHERE token_hash = %s", (_token_hash(token),))
         conn.commit()
@@ -1098,7 +1249,7 @@ def get_device_tokens_for_extension(
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     data: List[dict] = []
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         query = "SELECT token, platform, token_type FROM device_tokens WHERE extension = %s"
         params: List[Any] = [extension]
@@ -1118,7 +1269,7 @@ def prune_stale_device_tokens(days: int = 90) -> int:
     """Delete device tokens not refreshed in `days` days. Returns the number of rows deleted."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "DELETE FROM device_tokens WHERE last_seen_at < NOW() - INTERVAL %s DAY", (days,)
@@ -1141,7 +1292,7 @@ def check_database_exists(db_name: str) -> bool:
     config_no_db.pop('database')
     
     try:
-        conn = mysql.connector.connect(**config_no_db)
+        conn = connect_db(config_no_db)
         cursor = conn.cursor()
         cursor.execute("SHOW DATABASES LIKE %s", (db_name,))
         result = cursor.fetchone()
@@ -1164,7 +1315,7 @@ def execute_sql_file(sql_file_path: str) -> bool:
             sql_content = f.read()
         
         # Connect without database specified
-        conn = mysql.connector.connect(**config_no_db)
+        conn = connect_db(config_no_db)
         cursor = conn.cursor()
         
         # Split SQL content by semicolons and execute each statement
@@ -1225,7 +1376,7 @@ def init_settings_table():
         _settings_init_done = True
         try:
             config = get_db_config(os.getenv('DB_PASSWORD'),os.getenv('DB_OpDesk', 'OpDesk'))
-            conn = mysql.connector.connect(**config)
+            conn = connect_db(config)
             cursor = conn.cursor()
             cursor.execute("SHOW TABLES LIKE 'OpDesk_settings'")
             if not cursor.fetchone():
@@ -1273,7 +1424,7 @@ def init_settings_table():
     if execute_sql_file(schema_path):
         try:
             config = get_db_config(os.getenv('DB_PASSWORD'),os.getenv('DB_OpDesk', 'OpDesk'))
-            conn = mysql.connector.connect(**config)
+            conn = connect_db(config)
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS OpDesk_settings (
@@ -1320,22 +1471,12 @@ def get_setting(key: str, default: str = None) -> str:
     Returns:
         Setting value or default
     """
-    config = get_db_config(os.getenv('DB_PASSWORD'),'OpDesk')
-    
     try:
-        conn = mysql.connector.connect(**config)
-        cursor = conn.cursor(dictionary=True)
-        
-        cursor.execute("SELECT setting_value FROM OpDesk_settings WHERE setting_key = %s", (key,))
-        result = cursor.fetchone()
-        
-        cursor.close()
-        conn.close()
-        
-        if result:
-            return result['setting_value'] or default
-        return default
-        
+        with _settings_lock:
+            cache = _load_settings_cache()
+            if key not in cache:
+                return default
+            return cache[key] or default
     except Error as e:
         log.warning(f"⚠️  Database error getting setting {key}: {e}")
         return default
@@ -1346,12 +1487,13 @@ def delete_setting(key: str) -> bool:
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
         init_settings_table()
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM OpDesk_settings WHERE setting_key = %s", (key,))
         conn.commit()
         cursor.close()
         conn.close()
+        _invalidate_settings_cache()
         return True
     except Error as e:
         log.error(f"❌ Failed to delete setting {key}: {e}")
@@ -1375,7 +1517,7 @@ def set_setting(key: str, value: str) -> bool:
         # Ensure database and table exist
         init_settings_table()
         
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -1387,6 +1529,7 @@ def set_setting(key: str, value: str) -> bool:
         conn.commit()
         cursor.close()
         conn.close()
+        _invalidate_settings_cache()
         
         return True
         
@@ -1402,26 +1545,12 @@ def get_all_settings() -> dict:
     Returns:
         Dictionary of all settings
     """
-    config = get_db_config(os.getenv('DB_PASSWORD', ''),os.getenv('DB_OpDesk', 'OpDesk'))
-    settings = {}
-
     try:
-        conn = mysql.connector.connect(**config)
-        cursor = conn.cursor(dictionary=True)
-
-        cursor.execute("SELECT setting_key, setting_value FROM OpDesk_settings")
-        results = cursor.fetchall()
-
-        for row in results:
-            settings[row['setting_key']] = row['setting_value']
-
-        cursor.close()
-        conn.close()
-
+        with _settings_lock:
+            return dict(_load_settings_cache())
     except Error as e:
         log.warning(f"⚠️  Database error getting all settings: {e}")
-
-    return settings
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -1432,7 +1561,7 @@ def get_user_by_username(username: str) -> dict:
     """Get user by username. Returns dict with id, username, extension, name, role, password_hash, is_active or None."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, username, extension, name, role, password_hash, is_active FROM users WHERE username = %s",
@@ -1453,7 +1582,7 @@ def get_user_by_extension(extension: str) -> dict:
         return None
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, username, extension, name, role, password_hash, is_active FROM users WHERE extension = %s",
@@ -1484,7 +1613,7 @@ def update_last_login(user_id: int) -> None:
     """Update last_login_at for user."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("UPDATE users SET last_login_at = NOW() WHERE id = %s", (user_id,))
         conn.commit()
@@ -1530,7 +1659,7 @@ def get_all_users() -> list:
     """Get all users (id, username, extension, name, role, is_active, monitor_modes). No password_hash."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, username, extension, name, role, is_active FROM users ORDER BY username"
@@ -1570,7 +1699,7 @@ def create_user(username: str, password: str, name: str = None, extension: str =
         return None
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO users (username, extension, password_hash, name, role) "
@@ -1599,7 +1728,7 @@ def update_user(user_id: int | None = None, username: str = None, name: str = No
     """Update user. password optional (new hash). monitor_modes: optional list to set multiple modes. Returns True on success."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
 
         updates = []
@@ -1655,7 +1784,7 @@ def delete_user(user_id: int) -> bool:
     """Delete user and their group assignments and monitor modes. Returns True on success."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM user_groups WHERE user_id = %s", (user_id,))
         try:
@@ -1679,7 +1808,7 @@ def get_user_monitor_modes(user_id: int) -> list:
     """Return list of monitor modes for user (from user_monitor_modes). Default ['listen'] if none set."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         try:
             cursor.execute("SELECT mode FROM user_monitor_modes WHERE user_id = %s ORDER BY mode", (user_id,))
@@ -1704,7 +1833,7 @@ def set_user_monitor_modes(user_id: int, modes: list) -> bool:
         valid = ['listen']
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         try:
             cursor.execute("DELETE FROM user_monitor_modes WHERE user_id = %s", (user_id,))
@@ -1728,7 +1857,7 @@ def get_user_webrtc_credentials(user_id: int) -> Optional[dict]:
     """Get extension for the given user (for WebRTC softphone). Returns None if user not found."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT extension FROM users WHERE id = %s",
@@ -1749,7 +1878,7 @@ def get_user_by_id(user_id: int) -> Optional[dict]:
     """Get user by id (no password_hash). Includes monitor_modes (list)."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, username, extension, name, role, is_active FROM users WHERE id = %s",
@@ -1775,7 +1904,7 @@ def get_user_group_ids(user_id: int) -> list:
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     out = []
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT g.id FROM user_groups ug JOIN groups g ON ug.group_id = g.id WHERE ug.user_id = %s AND g.name NOT LIKE 'user\\_%' ORDER BY g.name",
@@ -1795,7 +1924,7 @@ def get_user_agents_and_queues(user_id: int) -> tuple:
     agents = []
     queues = []
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT group_id FROM user_groups WHERE user_id = %s", (user_id,))
         group_ids = [r['group_id'] for r in cursor.fetchall()]
@@ -1837,7 +1966,7 @@ def get_agent_login_queues(agent_ext: str) -> list:
     cursor = None
     queues = []
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT group_id FROM group_agents WHERE agent_ext = %s", (ext,))
         group_ids = [r['group_id'] for r in cursor.fetchall()]
@@ -1867,7 +1996,7 @@ def set_user_agents_and_queues(user_id: int, agent_extensions: list, queue_names
         return False
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         group_name = f"user_{user_id}"
         cursor.execute("SELECT id FROM groups WHERE name = %s", (group_name,))
@@ -1935,7 +2064,7 @@ def get_agent_name_by_extension(extension: str) -> Optional[str]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT name FROM users WHERE extension = %s "
@@ -1958,7 +2087,7 @@ def get_groups_list() -> list:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT id, name FROM groups WHERE name NOT LIKE 'user\_%' ORDER BY name")
         rows = cursor.fetchall()
@@ -1993,7 +2122,7 @@ def get_group(group_id: int):
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT id, name FROM groups WHERE id = %s", (group_id,))
         r = cursor.fetchone()
@@ -2032,7 +2161,7 @@ def create_group(name: str):
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("INSERT INTO groups (name) VALUES (%s)", (name,))
         gid = cursor.lastrowid
@@ -2054,7 +2183,7 @@ def update_group(group_id: int, name: str) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("UPDATE groups SET name = %s WHERE id = %s AND name NOT LIKE 'user\_%'", (name, group_id))
         ok = cursor.rowcount > 0
@@ -2076,7 +2205,7 @@ def set_group_agents(group_id: int, agent_extensions: list) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM group_agents WHERE group_id = %s", (group_id,))
         for ext in (agent_extensions or []):
@@ -2108,7 +2237,7 @@ def set_group_queues(group_id: int, queue_extensions: list) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM group_queues WHERE group_id = %s", (group_id,))
         for qext in (queue_extensions or []):
@@ -2146,7 +2275,7 @@ def set_group_users(group_id: int, user_ids: list) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM user_groups WHERE group_id = %s", (group_id,))
         for uid in clean_uids:
@@ -2179,7 +2308,7 @@ def set_user_groups(user_id: int, group_ids: list) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM user_groups WHERE user_id = %s", (user_id,))
         for gid in clean_gids:
@@ -2206,7 +2335,7 @@ def delete_group(group_id: int) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM groups WHERE id = %s AND name NOT LIKE 'user\_%'", (group_id,))
         ok = cursor.rowcount > 0
@@ -2223,7 +2352,7 @@ def get_agents_list() -> list:
     """Get list of agents from OpDesk agents table: [{ extension, name }, ...]."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT extension, name FROM agents ORDER BY extension")
         rows = cursor.fetchall()
@@ -2239,7 +2368,7 @@ def get_queues_list() -> list:
     """Get list of queues from OpDesk queues table: [{ extension, queue_name }, ...]. Excludes 'default' queue."""
     config = get_db_config(os.getenv('DB_PASSWORD', ''), os.getenv('DB_OpDesk', 'OpDesk'))
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT extension, queue_name FROM queues ORDER BY queue_name")
         rows = cursor.fetchall()
@@ -2271,7 +2400,7 @@ def sync_agents_from_extensions(extension_list: list, name_map: dict,
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         for ext in normalized:
             name = (name_map or {}).get(ext) or ext
@@ -2308,7 +2437,7 @@ def sync_queues_from_list(queue_extensions: list, name_map: dict = None,
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         for qext in normalized:
             name = (name_map or {}).get(qext) or qext
@@ -2356,7 +2485,7 @@ def init_call_supervision_table() -> None:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS call_supervision (
@@ -2398,7 +2527,7 @@ def record_supervision(
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             """INSERT INTO call_supervision
@@ -2436,7 +2565,7 @@ def get_supervision_by_spy_keys(keys: List[str]) -> dict:
     cursor = None
     out: dict = {}
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         placeholders = ", ".join(["%s"] * len(ids))
         cursor.execute(
@@ -2472,7 +2601,7 @@ def get_supervision_targets(target_linkedids: List[str]) -> dict:
     cursor = None
     out: dict = {}
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         placeholders = ", ".join(["%s"] * len(ids))
         cursor.execute(
@@ -2498,7 +2627,7 @@ def init_pause_reasons_table() -> None:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS pause_reasons (
@@ -2544,7 +2673,7 @@ def pause_reason_list(active_only: bool = False, include_system: bool = True) ->
     cursor = None
     out = []
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         conditions = []
         if active_only:
@@ -2572,7 +2701,7 @@ def pause_reason_create(code: str, label: str, productive: bool = False,
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO pause_reasons (code, label, productive, color, sort_order, is_active, is_system) "
@@ -2613,7 +2742,7 @@ def pause_reason_update(reason_id: int, fields: dict) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(f"UPDATE pause_reasons SET {', '.join(sets)} WHERE id = %s", tuple(params))
         conn.commit()
@@ -2633,7 +2762,7 @@ def pause_reason_delete(reason_id: int) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM pause_reasons WHERE id = %s AND is_system = 0", (reason_id,))
         ok = cursor.rowcount > 0
@@ -2654,7 +2783,7 @@ def pause_reason_get(code: str) -> Optional[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, code, label, productive, color, sort_order, is_active, is_system "
@@ -2678,7 +2807,7 @@ def init_agent_activity_table() -> None:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS agent_activity (
@@ -2718,7 +2847,7 @@ def agent_activity_transition(agent_ext: str, new_state: Optional[str], reason_c
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE agent_activity SET ended_at = NOW(), "
@@ -2751,7 +2880,7 @@ def agent_activity_close_all_open(source: str = 'system') -> int:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE agent_activity SET ended_at = NOW(), "
@@ -2820,7 +2949,7 @@ def init_api_keys_table() -> None:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS api_keys (
@@ -2878,7 +3007,7 @@ def create_api_key(name: str, scopes: List[str], created_by: Optional[int] = Non
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO api_keys (name, key_prefix, key_hash, scopes, created_by, expires_at) "
@@ -2904,7 +3033,7 @@ def list_api_keys() -> List[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT * FROM api_keys ORDER BY created_at DESC, id DESC")
         return [_row_to_api_key(r) for r in cursor.fetchall()]
@@ -2921,7 +3050,7 @@ def get_api_key(key_id: int) -> Optional[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT * FROM api_keys WHERE id = %s", (key_id,))
         row = cursor.fetchone()
@@ -2960,7 +3089,7 @@ def update_api_key(key_id: int, name: Optional[str] = None, scopes: Optional[Lis
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(f"UPDATE api_keys SET {', '.join(fields)} WHERE id = %s", values)
         conn.commit()
@@ -2978,7 +3107,7 @@ def delete_api_key(key_id: int) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM api_keys WHERE id = %s", (key_id,))
         conn.commit()
@@ -3004,7 +3133,7 @@ def lookup_api_key(plaintext: str) -> Optional[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT * FROM api_keys WHERE key_hash = %s AND enabled = 1 "
@@ -3055,7 +3184,7 @@ def init_webhook_deliveries_table() -> None:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -3120,7 +3249,7 @@ def insert_webhook_delivery(*, url: str, method: str = 'POST',
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO webhook_deliveries "
@@ -3192,7 +3321,7 @@ def list_webhook_deliveries(success: Optional[bool] = None, call_id: Optional[st
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         # No COUNT(*): Rule 5.1 says expose `total` only where it is cheap, and it is
         # not cheap here. The lookahead row below answers "is there a next page?",
@@ -3224,7 +3353,7 @@ def get_webhook_delivery(delivery_id: int) -> Optional[dict]:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT * FROM webhook_deliveries WHERE id = %s", (delivery_id,))
         row = cursor.fetchone()
@@ -3257,7 +3386,7 @@ def prune_webhook_deliveries(days: int = 30) -> int:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "DELETE FROM webhook_deliveries WHERE created_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
@@ -3282,7 +3411,7 @@ def init_contacts_table() -> None:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS contacts (
@@ -3311,7 +3440,7 @@ def list_contacts() -> list:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             "SELECT id, name, phone, phone_key, company, notes, source, created_at, updated_at "
@@ -3333,7 +3462,7 @@ def create_contact(name: str, phone: str, phone_key: str,
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO contacts (name, phone, phone_key, company, notes, source) "
@@ -3361,7 +3490,7 @@ def update_contact(contact_id: int, name: str, phone: str, phone_key: str,
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE contacts SET name=%s, phone=%s, phone_key=%s, company=%s, notes=%s, "
@@ -3390,7 +3519,7 @@ def delete_contact(contact_id: int) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("DELETE FROM contacts WHERE id=%s", (contact_id,))
         conn.commit()
@@ -3411,7 +3540,7 @@ def add_crm_contact_if_new(phone: str, phone_key: str, name: str) -> bool:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute(
             "INSERT IGNORE INTO contacts (name, phone, phone_key, source) VALUES (%s,%s,%s,'crm')",
@@ -3432,7 +3561,7 @@ def get_contacts_for_resolver() -> list:
     conn = None
     cursor = None
     try:
-        conn = mysql.connector.connect(**config)
+        conn = connect_db(config)
         cursor = conn.cursor()
         cursor.execute("SELECT phone_key, name FROM contacts")
         return cursor.fetchall() or []

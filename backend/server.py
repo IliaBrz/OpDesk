@@ -1689,7 +1689,7 @@ async def webrtc_config(request: Request, current_user: dict = Depends(get_curre
     (from DB). Used by the React softphone to register with SIP.js.
     """
     server = resolve_webrtc_pbx_server(request)
-    creds = get_user_webrtc_credentials(current_user["id"])
+    creds = await asyncio.to_thread(get_user_webrtc_credentials, current_user["id"])
     ice_servers = get_ice_servers()
     if not creds:
         return {
@@ -1699,7 +1699,7 @@ async def webrtc_config(request: Request, current_user: dict = Depends(get_curre
             "ice_servers": ice_servers,
         }
     ext = creds.get("extension")
-    secret = get_extension_secret_from_db(ext) if ext else None
+    secret = await asyncio.to_thread(get_extension_secret_from_db, ext) if ext else None
     return {
         "server": server,
         "extension": ext,
@@ -2352,7 +2352,7 @@ async def api_list_extensions_webrtc(
     current_user: dict = Depends(get_current_user),
 ):
     """List extensions with webrtc flag. Admin: all; agent: own extension; supervisor: own + allowed_agent_extensions."""
-    all_exts = get_extensions_with_webrtc_from_users()
+    all_exts = await asyncio.to_thread(get_extensions_with_webrtc_from_users)
     role = current_user.get("role")
     user_ext = current_user.get("extension")
     allowed = current_user.get("allowed_agent_extensions") or []
@@ -2373,9 +2373,9 @@ async def api_get_extension_credentials(
     current_user: dict = Depends(require_admin),
 ):
     """Return PBX SIP username, secret, display name, and WebRTC flag for an extension (admin only)."""
-    secret = get_extension_secret_from_db(extension)
-    names = get_extension_names_from_db()
-    webrtc_list = get_extensions_with_webrtc_from_users()
+    secret = await asyncio.to_thread(get_extension_secret_from_db, extension)
+    names = await asyncio.to_thread(get_extension_names_from_db)
+    webrtc_list = await asyncio.to_thread(get_extensions_with_webrtc_from_users)
     webrtc = next((e.get("webrtc", "no") for e in webrtc_list if str(e.get("extension")) == str(extension)), "no")
     return {"username": extension, "password": secret or "", "name": names.get(extension, ""), "webrtc": webrtc}
 
@@ -2465,7 +2465,9 @@ async def api_set_extension_dnd(
 async def api_list_pause_reasons(current_user: dict = Depends(get_current_user)):
     """List pause reasons. Admins see all; everyone else sees active codes only."""
     is_admin = current_user.get("role") == "admin"
-    reasons = pause_reason_list(active_only=not is_admin, include_system=True)
+    reasons = await asyncio.to_thread(
+        pause_reason_list, active_only=not is_admin, include_system=True
+    )
     return {"reasons": reasons}
 
 
@@ -2767,7 +2769,7 @@ async def websocket_endpoint(websocket: WebSocket):
             return
     payload = decode_token(token)
     user_id = int(payload["sub"])
-    user_scope = _get_user_scope(user_id)
+    user_scope = await asyncio.to_thread(_get_user_scope, user_id)
     await manager.connect(websocket, user_scope=user_scope)
     
     try:
@@ -3148,7 +3150,7 @@ async def api_transfer_call(
         raise HTTPException(status_code=503, detail="AMI not connected")
 
     # Prefer WebRTC extension mapping; fall back to user's primary extension
-    creds = get_user_webrtc_credentials(current_user["id"])
+    creds = await asyncio.to_thread(get_user_webrtc_credentials, current_user["id"])
     source_ext = (creds or {}).get("extension") or current_user.get("extension")
     if not source_ext:
         raise HTTPException(status_code=400, detail="No extension associated with current user")
@@ -4122,7 +4124,9 @@ async def get_call_notifications_endpoint(
     if status and status not in ("new", "read", "archived"):
         raise HTTPException(status_code=400, detail="Invalid status")
     try:
-        notifications = get_call_notifications_from_db(extension=extension, status_flag=status, limit=limit)
+        notifications = await asyncio.to_thread(
+            get_call_notifications_from_db, extension=extension, status_flag=status, limit=limit
+        )
         if current_user.get("role") != "admin" and allowed and not extension:
             notifications = [n for n in notifications if n.get("extension") in allowed]
         return {"notifications": notifications, "total": len(notifications)}
@@ -4263,7 +4267,7 @@ async def save_settings(settings_data: dict, current_user: dict = Depends(requir
 async def get_settings(current_user: dict = Depends(require_admin)):
     """Get all settings from database."""
     try:
-        settings = get_all_settings()
+        settings = await asyncio.to_thread(get_all_settings)
         return {
             "success": True,
             "settings": settings
@@ -4277,7 +4281,7 @@ async def get_settings(current_user: dict = Depends(require_admin)):
 async def get_setting_by_key(key: str, current_user: dict = Depends(require_admin)):
     """Get a specific setting by key."""
     try:
-        value = get_setting(key)
+        value = await asyncio.to_thread(get_setting, key)
         return {
             "success": True,
             "key": key,
@@ -4983,7 +4987,7 @@ if __name__ == "__main__":
             port=port,
             ssl_certfile=ssl_cert,
             ssl_keyfile=ssl_key,
-            reload=True,
+            reload=False,
             log_level="info",
         )
     else:
@@ -4993,7 +4997,7 @@ if __name__ == "__main__":
             "server:app",
             host=os.getenv("OPDESK_BIND_HOST", "0.0.0.0"),
             port=port,
-            reload=True,
+            reload=False,
             log_level="info",
         )
 
